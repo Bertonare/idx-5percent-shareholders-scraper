@@ -1,6 +1,6 @@
 # IDX Shareholder Parser
 
-A desktop GUI tool for fetching and parsing 5%+ shareholder disclosures from the Indonesia Stock Exchange (IDX). The application identifies issuers (emiten) with ownership changes and lists all of their current 5%+ shareholders in a structured table.
+A desktop GUI tool for fetching and parsing **> 5% (daily)** and **> 1% (monthly)** shareholder disclosures from the Indonesia Stock Exchange (IDX). The application identifies shareholders with ownership changes (`Perubahan`) and displays them in a structured table with automatic CSV export.
 
 <p align="center">
   <img src="https://i.imgur.com/VJWgyfH.png" alt="IDX Shareholder Parser Screenshot" width="550">
@@ -20,11 +20,13 @@ To use the app, simply **download the latest ZIP release** from the **Releases**
 
 ## Features
 
-- Fetch the latest or a specific date IDX disclosure
-- Automatically parse IDX PDF files
-- Includes only issuers with ownership changes
-- Displays all current 5%+ shareholders for each changing issuer
-- Automatically translate into CSV
+- Switch between **> 5% (Daily)** and **> 1% (Monthly)** IDX shareholder disclosures
+- Fetch the **Latest** disclosure or use **Pick Exact Date** (matches exact date for 5% and target month for 1%)
+- Automatically parse IDX Excel (`.xlsx`) and legacy PDF disclosures
+- Computes month-over-month `Perubahan` for 1% reports by comparing against the previous month's disclosure
+- Highlights ownership changes in green/red and supports toggling between **Simple View** and detailed columns
+- Live **Filter** box to search by ticker code (`Kode Efek` / `SHARE_CODE`), investor name, or issuer name
+- Caches downloaded files in `downloads/` and parsed CSV results in `results/`
 
 ## Environment
 
