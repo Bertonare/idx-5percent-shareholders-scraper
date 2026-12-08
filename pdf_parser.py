@@ -1,4 +1,5 @@
 import os
+from datetime import datetime
 import numpy as np
 import pdfplumber
 import pandas as pd
@@ -6,6 +7,216 @@ import re
 
 RESULT_DIR = "results"
 os.makedirs(RESULT_DIR, exist_ok=True)
+TICKER_DTYPE = {"Kode Efek": str, "SHARE_CODE": str}
+ONE_PERCENT_META_COLS = [
+    "ISSUER_NAME",
+    "INVESTOR_CLASSIFICATION",
+    "CONTROLLER_OR_AFFILIATE",
+    "LOCAL_FOREIGN",
+    "NATIONALITY",
+    "DOMICILE",
+]
+ONE_PERCENT_NUM_COLS = [
+    "HOLDINGS_SCRIPLESS",
+    "HOLDINGS_SCRIP",
+    "TOTAL_HOLDING_SHARES",
+    "PERCENTAGE",
+]
+
+
+def _read_cached_csv(csv_path: str) -> pd.DataFrame:
+    return pd.read_csv(csv_path, dtype=TICKER_DTYPE)
+
+
+def _extract_one_percent_date_label(df: pd.DataFrame, excel_path: str) -> str:
+    if "DATE" in df.columns:
+        parsed_dates = pd.to_datetime(df["DATE"], errors="coerce").dropna()
+        if not parsed_dates.empty:
+            return parsed_dates.iloc[0].strftime("%d-%b-%Y").upper()
+
+    basename = os.path.basename(excel_path)
+    m = re.match(r"^(\d{8})_", basename)
+    if m:
+        try:
+            return datetime.strptime(m.group(1), "%Y%m%d").strftime("%d-%b-%Y").upper()
+        except ValueError:
+            pass
+    return "Date"
+
+
+def _load_one_percent_snapshot(excel_path: str) -> tuple[pd.DataFrame, str]:
+    """Read and normalize a single monthly 1% shareholder Excel report."""
+    df_raw = pd.read_excel(excel_path, header=None)
+
+    header_idx = -1
+    for idx, row in df_raw.iterrows():
+        row_str = " ".join(str(x) for x in row if pd.notna(x)).upper()
+        if "SHARE_CODE" in row_str and "ISSUER_NAME" in row_str:
+            header_idx = idx
+            break
+
+    if header_idx == -1:
+        raise ValueError(f"Could not find 1% header row in Excel: {os.path.basename(excel_path)}")
+
+    raw_header = [
+        str(c).strip() if pd.notna(c) else f"Col_{i}"
+        for i, c in enumerate(df_raw.iloc[header_idx].tolist())
+    ]
+
+    df = df_raw.iloc[header_idx + 1:].copy()
+    df.columns = raw_header
+
+    # Older 1% files (Feb-Mar 2026) used INVESTOR_TYPE instead of INVESTOR_CLASSIFICATION.
+    if "INVESTOR_TYPE" in df.columns and "INVESTOR_CLASSIFICATION" not in df.columns:
+        df = df.rename(columns={"INVESTOR_TYPE": "INVESTOR_CLASSIFICATION"})
+
+    if "SHARE_CODE" in df.columns:
+        # Excel may store ticker 'TRUE' as boolean True; restore uppercase 4-char string.
+        df["SHARE_CODE"] = (
+            df["SHARE_CODE"]
+            .where(df["SHARE_CODE"].notna(), "")
+            .astype(str)
+            .str.strip()
+            .str.upper()
+        )
+        df = df[df["SHARE_CODE"].str.match(r"^[A-Z0-9]{4}$", na=False)].copy()
+
+    date_label = _extract_one_percent_date_label(df, excel_path)
+
+    for col in ["ISSUER_NAME", "INVESTOR_NAME"] + ONE_PERCENT_META_COLS[1:]:
+        if col in df.columns:
+            series = df[col].where(df[col].notna(), np.nan)
+            mask = series.notna()
+            cleaned = series.loc[mask].astype(str).str.strip()
+            cleaned = cleaned.replace({"None": np.nan, "none": np.nan, "": np.nan, "nan": np.nan, "NaN": np.nan})
+            df[col] = np.nan
+            df[col] = df[col].astype(object)
+            df.loc[mask, col] = cleaned
+
+    if "INVESTOR_NAME" in df.columns:
+        df = df[df["INVESTOR_NAME"].notna()].copy()
+
+    for col in ONE_PERCENT_NUM_COLS:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
+        else:
+            df[col] = 0
+
+    for col in ONE_PERCENT_META_COLS:
+        if col not in df.columns:
+            df[col] = np.nan
+
+    # Aggregate in case a shareholder appears in both scrip and scripless accounts.
+    agg_spec = {col: "first" for col in ONE_PERCENT_META_COLS}
+    for col in ONE_PERCENT_NUM_COLS:
+        agg_spec[col] = "sum"
+
+    df_agg = df.groupby(["SHARE_CODE", "INVESTOR_NAME"], as_index=False).agg(agg_spec)
+    return df_agg, date_label
+
+
+def parse_one_percent_excel(
+    excel_path: str,
+    previous_excel_path: str | None = None,
+    log_callback=None,
+) -> pd.DataFrame:
+    """
+    Parse a monthly IDX >1% shareholder Excel file and compute month-over-month
+    share changes against the previous month's report when available.
+    """
+    excel_filename = os.path.basename(excel_path)
+    stem = os.path.splitext(excel_filename)[0]
+    csv_filename = f"{stem}_diff.csv" if previous_excel_path else f"{stem}.csv"
+    csv_path = os.path.join(RESULT_DIR, csv_filename)
+
+    if os.path.exists(csv_path):
+        if log_callback:
+            log_callback(f"CSV already exists, loading from {csv_path}")
+        print(f"CSV already exists, loading from {csv_path}")
+        return _read_cached_csv(csv_path)
+
+    if log_callback:
+        log_callback(f"Parsing 1% Excel file: {excel_filename}...")
+    print(f"Parsing 1% Excel file: {excel_filename}...")
+
+    curr_df, curr_date = _load_one_percent_snapshot(excel_path)
+
+    if not previous_excel_path or not os.path.exists(previous_excel_path):
+        df_out = curr_df.copy()
+        df_out["Perubahan"] = 0
+        df_out = df_out.sort_values(
+            ["SHARE_CODE", "TOTAL_HOLDING_SHARES", "INVESTOR_NAME"],
+            ascending=[True, False, True],
+        ).reset_index(drop=True)
+        df_out.insert(0, "No", range(1, len(df_out) + 1))
+
+        if not df_out.empty:
+            df_out.to_csv(csv_path, index=False)
+        if log_callback:
+            log_callback(f"Done. No previous month found; loaded {len(df_out)} rows.")
+        print(f"Parsed 1% snapshot and saved CSV to {csv_path}")
+        return df_out
+
+    if log_callback:
+        log_callback(f"Comparing with previous month: {os.path.basename(previous_excel_path)}...")
+    prev_df, prev_date = _load_one_percent_snapshot(previous_excel_path)
+    if prev_date == curr_date:
+        prev_date = f"{prev_date} (Prev)"
+
+    merged = pd.merge(
+        curr_df,
+        prev_df,
+        on=["SHARE_CODE", "INVESTOR_NAME"],
+        how="outer",
+        suffixes=("_curr", "_prev"),
+    )
+
+    out_data = {
+        "SHARE_CODE": merged["SHARE_CODE"],
+        "ISSUER_NAME": merged["ISSUER_NAME_curr"].combine_first(merged["ISSUER_NAME_prev"]),
+        "INVESTOR_NAME": merged["INVESTOR_NAME"],
+    }
+    for col in ONE_PERCENT_META_COLS[1:]:
+        out_data[col] = merged[f"{col}_curr"].combine_first(merged[f"{col}_prev"])
+
+    prev_shares = pd.to_numeric(merged["TOTAL_HOLDING_SHARES_prev"], errors="coerce").fillna(0).astype("int64")
+    curr_shares = pd.to_numeric(merged["TOTAL_HOLDING_SHARES_curr"], errors="coerce").fillna(0).astype("int64")
+    prev_pct = pd.to_numeric(merged["PERCENTAGE_prev"], errors="coerce").fillna(0.0).round(2)
+    curr_pct = pd.to_numeric(merged["PERCENTAGE_curr"], errors="coerce").fillna(0.0).round(2)
+    curr_scripless = pd.to_numeric(merged["HOLDINGS_SCRIPLESS_curr"], errors="coerce").fillna(0).astype("int64")
+    curr_scrip = pd.to_numeric(merged["HOLDINGS_SCRIP_curr"], errors="coerce").fillna(0).astype("int64")
+
+    out_data[f"HOLDINGS_SCRIPLESS ({curr_date})"] = curr_scripless
+    out_data[f"HOLDINGS_SCRIP ({curr_date})"] = curr_scrip
+    out_data[f"Total Shares ({prev_date})"] = prev_shares
+    out_data[f"Percentage ({prev_date})"] = prev_pct
+    out_data[f"Total Shares ({curr_date})"] = curr_shares
+    out_data[f"Percentage ({curr_date})"] = curr_pct
+    out_data["Perubahan"] = curr_shares - prev_shares
+    out_data["Perubahan (%)"] = (curr_pct - prev_pct).round(2)
+
+    df_diff = pd.DataFrame(out_data)
+    # Drop optional metadata column if completely empty across both months (e.g. pre-Oct 2026).
+    if "CONTROLLER_OR_AFFILIATE" in df_diff.columns and df_diff["CONTROLLER_OR_AFFILIATE"].isna().all():
+        df_diff = df_diff.drop(columns=["CONTROLLER_OR_AFFILIATE"])
+
+    df_changes = df_diff[df_diff["Perubahan"] != 0].copy()
+    df_changes = df_changes.sort_values(
+        ["SHARE_CODE", f"Total Shares ({curr_date})", "INVESTOR_NAME"],
+        ascending=[True, False, True],
+    ).reset_index(drop=True)
+    df_changes.insert(0, "No", range(1, len(df_changes) + 1))
+
+    if not df_changes.empty:
+        df_changes.to_csv(csv_path, index=False)
+        if log_callback:
+            log_callback(f"Done. Found {len(df_changes)} changed rows (vs {prev_date}).")
+    else:
+        if log_callback:
+            log_callback(f"Done. No changes found compared to {prev_date}.")
+
+    print(f"Parsed 1% diff and saved CSV to {csv_path}")
+    return df_changes
 
 
 def parse_shareholder_excel(excel_path: str, log_callback=None) -> pd.DataFrame:
@@ -21,7 +232,7 @@ def parse_shareholder_excel(excel_path: str, log_callback=None) -> pd.DataFrame:
         if log_callback:
             log_callback(f"CSV already exists, loading from {csv_path}")
         print(f"CSV already exists, loading from {csv_path}")
-        return pd.read_csv(csv_path)
+        return _read_cached_csv(csv_path)
 
     if log_callback:
         log_callback(f"Parsing Excel file: {excel_filename}...")
@@ -132,19 +343,34 @@ def parse_shareholder_excel(excel_path: str, log_callback=None) -> pd.DataFrame:
     return df_changes
 
 
-def parse_shareholder_pdf(pdf_path: str, log_callback=None) -> pd.DataFrame:
+def parse_shareholder_pdf(
+    pdf_path: str,
+    log_callback=None,
+    data_type: str = "5%",
+    previous_path: str | None = None,
+) -> pd.DataFrame:
     """
-    Parse a shareholder ownership file (PDF or Excel) from IDX (Pemegang Saham di atas 5%) and
+    Parse a shareholder ownership file (PDF or Excel) from IDX (5% or 1%) and
     return a cleaned DataFrame containing relevant information.
     Skips parsing if CSV already exists in the results folder.
 
     Args:
         pdf_path (str): Path to the PDF or Excel file
+        log_callback (callable | None): Optional status logger
+        data_type (str): "5%" or "1%"
+        previous_path (str | None): Optional previous-month 1% Excel path for MoM comparison
 
     Returns:
         pd.DataFrame: Filtered DataFrame of affected emitens
     """
+    is_one_percent = data_type == "1%" or "satu-persen" in os.path.basename(pdf_path).lower()
     if pdf_path.lower().endswith((".xlsx", ".xls")):
+        if is_one_percent:
+            return parse_one_percent_excel(
+                pdf_path,
+                previous_excel_path=previous_path,
+                log_callback=log_callback,
+            )
         return parse_shareholder_excel(pdf_path, log_callback)
 
     # Determine corresponding CSV path
@@ -157,7 +383,7 @@ def parse_shareholder_pdf(pdf_path: str, log_callback=None) -> pd.DataFrame:
             log_callback(f"CSV already exists, loading from {csv_path}")
         print(f"CSV already exists, loading from {csv_path}")
 
-        return pd.read_csv(csv_path)
+        return _read_cached_csv(csv_path)
 
     # --- Parse PDF ---
     all_rows = []
